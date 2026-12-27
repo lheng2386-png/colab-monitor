@@ -63,6 +63,31 @@ class ClassifyLineTest(unittest.TestCase):
     def test_ready_with_trailing_spaces(self):
         self.assertEqual(errors.classify_line("  [colab] Session READY.  \n"), "READY")
 
+    def test_ready_is_anchored_and_not_matched_on_failure_lines(self):
+        # READY 必须独立成行；含 READY 字样的失败行（例如检查 READY 失败）不能判成功
+        for line in (
+            "Session READY check failed: HTTP 503",
+            "[colab] Session READY check failed",
+            "Session READY check timed out",
+            "[colab] Session READY check returned HTTP 429",
+            "Session READY. failed to attach",
+        ):
+            kind = errors.classify_line(line)
+            self.assertNotEqual(kind, "READY", f"line={line!r} kind={kind}")
+            self.assertTrue(
+                errors.kind_is_failure(kind),
+                f"line={line!r} kind={kind}",
+            )
+        # 前导/尾随日志前缀等非标准行不误判
+        for line in (
+            "INFO Session READY.",
+            "[colab] Session READY. (retrying)",
+            "Session READY soon",
+        ):
+            self.assertNotEqual(
+                errors.classify_line(line), "READY", f"line={line!r}"
+            )
+
     def test_allocation_refused(self):
         # "precondition failed" 文案同时提到 too many sessions 和 capacity，
         # 实现归为 NO_CAPACITY 或 TOO_MANY 均可接受。

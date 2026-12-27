@@ -26,14 +26,16 @@ TPU_CHOICES = ["V5E1", "V6E1"]
 CONFIG_VERSION = 1
 DEFAULT_CONFIG_PATH = "~/.config/colab-monitor/config.json"
 
-# 数值默认值 / 合法下限
+# 数值默认值 / 合法范围
 _DEFAULT_RETRY_INTERVAL = 15.0
 _MIN_RETRY_INTERVAL = 1.0
 _DEFAULT_MIN_BALANCE = 0.0
 _MIN_MIN_BALANCE = 0.0
 _DEFAULT_TIMEOUT = 120.0
 _MIN_TIMEOUT = 5.0
+_MAX_TIMEOUT = 900.0
 _DEFAULT_SESSION_NAME = "grab"
+_SESSION_NAME_MAX_LEN = 64  # 与 README / GUI 的会话名长度上限对齐（GUI 更严：1~32）
 _DEFAULT_ACCELERATOR = "T4"
 
 
@@ -55,16 +57,53 @@ def _to_bool(value: Any, default: bool) -> bool:
 
 
 def _to_float(value: Any, default: float) -> float:
-    """把任意输入宽容地转成有限 float，失败时返回 default。"""
+    """把任意输入宽容地转成有限 float，失败时返回 default。
+
+    ``float(10**400)`` / ``float("1e10000")`` 在 Python 里会抛 OverflowError，
+    必须一并捕获，否则 ConfigStore.load() 会丢掉整个账号的配置。
+    """
     if isinstance(value, bool):
         return float(value)
     try:
         result = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     if not math.isfinite(result):
         return default
     return result
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    """把有限数值夹到 [low, high]。"""
+    if not math.isfinite(value):
+        return low
+    if value < low:
+        return low
+    if value > high:
+        return high
+    return value
+
+
+def _is_finite_number(value: Any) -> bool:
+    """True 表示 value 是有限的 int/float（排除 bool、NaN、Inf、超大 int）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError, TypeError):
+        return False
+
+
+def _normalize_session_name(value: Any) -> str:
+    """宽容地规范化会话名：非字符串 / 空白 / 控制字符 / 过长都回退默认值。"""
+    if not isinstance(value, str):
+        return _DEFAULT_SESSION_NAME
+    text = value.strip()
+    if not text or len(text) > _SESSION_NAME_MAX_LEN:
+        return _DEFAULT_SESSION_NAME
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        return _DEFAULT_SESSION_NAME
+    return text
 
 
 def _normalize_accelerator(value: Any) -> str:
@@ -86,6 +125,7 @@ class AccountConfig:
 
     id: str  # 对应 Account.id，如 "acct1"
     enabled: bool = False  # 是否参与自动抢 GPU
+    batch: bool = True  # 是否参与「⚡ 一键抢卡（全部）」批量抢卡
     accelerator: str = "T4"  # 目标加速器：GPU_CHOICES 或 TPU_CHOICES 之一
     is_tpu: bool = False  # True 表示 accelerator 是 TPU 型号
     session_name: str = "grab"  # colab new -s 的会话名
@@ -112,6 +152,8 @@ class AccountConfig:
             raise ValueError("id 必须是非空字符串")
         if not isinstance(self.enabled, bool):
             raise ValueError("enabled 必须是 bool")
+        if not isinstance(self.batch, bool):
+            raise ValueError("batch 必须是 bool")
         if not isinstance(self.check_eligibility, bool):
             raise ValueError("check_eligibility 必须是 bool")
         if not isinstance(self.high_mem, bool):
@@ -130,39 +172,47 @@ class AccountConfig:
             raise ValueError(
                 f"is_tpu={self.is_tpu} 与 accelerator={self.accelerator!r} 不一致"
             )
-        if not isinstance(self.session_name, str) or not self.session_name.strip():
-            raise ValueError("session_name 必须是非空字符串")
-        if (
-            isinstance(self.retry_interval, bool)
-            or not isinstance(self.retry_interval, (int, float))
-            or not math.isfinite(self.retry_interval)
-            or self.retry_interval < _MIN_RETRY_INTERVAL
+        if not self._session_name_valid(self.session_name):
+            raise ValueError(
+                f"session_name 必须是 1~{_SESSION_NAME_MAX_LEN} 个字符的非空字符串，"
+                "且不能包含控制字符"
+            )
+        if not _is_finite_number(self.retry_interval) or (
+            self.retry_interval < _MIN_RETRY_INTERVAL
         ):
             raise ValueError(
                 f"retry_interval 必须是 >= {_MIN_RETRY_INTERVAL} 的有限数值"
             )
-        if (
-            isinstance(self.min_balance, bool)
-            or not isinstance(self.min_balance, (int, float))
-            or not math.isfinite(self.min_balance)
-            or self.min_balance < _MIN_MIN_BALANCE
+        if not _is_finite_number(self.min_balance) or (
+            self.min_balance < _MIN_MIN_BALANCE
         ):
             raise ValueError(
                 f"min_balance 必须是 >= {_MIN_MIN_BALANCE} 的有限数值"
             )
-        if (
-            isinstance(self.timeout, bool)
-            or not isinstance(self.timeout, (int, float))
-            or not math.isfinite(self.timeout)
-            or self.timeout < _MIN_TIMEOUT
+        if not _is_finite_number(self.timeout) or (
+            not (_MIN_TIMEOUT <= self.timeout <= _MAX_TIMEOUT)
         ):
-            raise ValueError(f"timeout 必须是 >= {_MIN_TIMEOUT} 的有限数值")
+            raise ValueError(
+                f"timeout 必须是 {_MIN_TIMEOUT}~{_MAX_TIMEOUT} 之间的有限数值"
+            )
+
+    @staticmethod
+    def _session_name_valid(value: Any) -> bool:
+        if not isinstance(value, str):
+            return False
+        stripped = value.strip()
+        if not (1 <= len(stripped) <= _SESSION_NAME_MAX_LEN):
+            return False
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+            return False
+        return True
 
     def to_dict(self) -> dict:
         """序列化为可写入 JSON 的字典。"""
         return {
             "id": self.id,
             "enabled": bool(self.enabled),
+            "batch": bool(self.batch),
             "accelerator": self.accelerator,
             "is_tpu": bool(self.is_tpu),
             "session_name": self.session_name,
@@ -179,7 +229,9 @@ class AccountConfig:
 
         - 非法 accelerator 回退为 "T4"；
         - accelerator 属于 TPU_CHOICES 时 is_tpu 修正为 True，GPU 强制 False；
-        - 数值字段越界时修正到合法下限，无法解析时取默认值。
+        - 数值字段越界时修正到合法范围（timeout 夹到 5~900），无法解析或
+          非有限值时取默认值；
+        - session_name 非字符串 / 空白 / 含控制字符 / 长度不在 1..64 时回退默认值。
         """
         if not isinstance(data, dict):
             data = {}
@@ -193,9 +245,7 @@ class AccountConfig:
         is_tpu = _is_tpu_model(accelerator)
 
         raw_session = data.get("session_name")
-        session_name = (
-            raw_session.strip() if isinstance(raw_session, str) else ""
-        ) or _DEFAULT_SESSION_NAME
+        session_name = _normalize_session_name(raw_session)
 
         retry_interval = max(
             _MIN_RETRY_INTERVAL,
@@ -205,14 +255,16 @@ class AccountConfig:
             _MIN_MIN_BALANCE,
             _to_float(data.get("min_balance"), _DEFAULT_MIN_BALANCE),
         )
-        timeout = max(
-            _MIN_TIMEOUT,
+        timeout = _clamp(
             _to_float(data.get("timeout"), _DEFAULT_TIMEOUT),
+            _MIN_TIMEOUT,
+            _MAX_TIMEOUT,
         )
 
         return cls(
             id=acc_id,
             enabled=_to_bool(data.get("enabled"), False),
+            batch=_to_bool(data.get("batch"), True),
             accelerator=accelerator,
             is_tpu=is_tpu,
             session_name=session_name,

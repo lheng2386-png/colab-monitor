@@ -21,6 +21,7 @@ from tkinter import ttk
 from typing import Callable, Optional
 
 from config import AccountConfig, GPU_CHOICES, TPU_CHOICES
+from rates import format_rate
 
 ACCEL_CHOICES = GPU_CHOICES + TPU_CHOICES  # 下拉框显示选项
 
@@ -38,6 +39,8 @@ _SESSION_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,%d}" % SESSION_NAME_MAX_LEN)
 DEBOUNCE_MS = 300
 
 FOOTER_TEXT = "每个账号独立配置；抢卡在后台进行，可随时停止。"
+# 目标加速器右侧的估算消耗提示（非官方数值，实际以账号实时速率为准）
+RATE_HINT_PREFIX = "参考消耗：≈"
 BALANCE_HINT_TEXT = "余额低于此值不抢"
 
 
@@ -70,6 +73,7 @@ class AccountConfigPanel(ttk.Frame):
 
         # ---------------------------------------------------------- 变量
         self.enabled_var = tk.BooleanVar(master=self, value=False)
+        self.batch_var = tk.BooleanVar(master=self, value=True)
         self.accel_var = tk.StringVar(master=self, value="T4")
         self.session_var = tk.StringVar(master=self, value="grab")
         self.retry_var = tk.StringVar(master=self, value="15")
@@ -108,6 +112,13 @@ class AccountConfigPanel(ttk.Frame):
         )
         self.accel_combo.bind(
             "<<ComboboxSelected>>", self._on_immediate, add="+"
+        )
+        # 估算消耗提示：跟随所选加速器即时更新
+        self.rate_hint = ttk.Label(
+            self,
+            text=self._rate_hint_text("T4"),
+            foreground="gray",
+            font=small_font,
         )
 
         self.session_label = ttk.Label(self, text="会话名")
@@ -151,6 +162,12 @@ class AccountConfigPanel(ttk.Frame):
             width=10,
         )
 
+        self.batch_check = ttk.Checkbutton(
+            self,
+            text="参与「一键抢卡（全部）」批量抢卡",
+            variable=self.batch_var,
+            command=self._on_toggle,
+        )
         self.check_elig_check = ttk.Checkbutton(
             self,
             text="抢前检查 GPU/TPU 资格",
@@ -172,41 +189,59 @@ class AccountConfigPanel(ttk.Frame):
         )
 
         # ---------------------------------------------------------- 布局
+        # 4 列：0=标签1, 1=控件1, 2=标签2/提示, 3=控件2（吸收剩余宽度）
+        # 7 行紧凑排布（数值项两两同行），保证最小窗口 1000x660 下
+        # 右侧配置面板不挤占上方表格的高度。
         self.columnconfigure(0, weight=0)
-        self.columnconfigure(1, weight=1)
-        pad = {"padx": 4, "pady": 2}
+        self.columnconfigure(1, weight=0)
+        self.columnconfigure(2, weight=0)
+        self.columnconfigure(3, weight=1)
+        pad = {"padx": 4, "pady": 1}
 
+        # 第 0 行：启用自动抢卡 + 参与批量抢卡并排
         self.enabled_check.grid(
-            row=0, column=0, columnspan=2, sticky="w", padx=4, pady=(4, 4)
+            row=0, column=0, columnspan=2, sticky="w", padx=4, pady=(3, 1)
+        )
+        self.batch_check.grid(
+            row=0, column=2, columnspan=2, sticky="w", padx=(8, 4), pady=(3, 1)
         )
 
+        # 第 1 行：目标加速器 + 估算消耗提示（同行右侧）
         self.accel_label.grid(row=1, column=0, sticky="w", **pad)
         self.accel_combo.grid(row=1, column=1, sticky="w", **pad)
+        self.rate_hint.grid(
+            row=1, column=2, columnspan=2, sticky="w", padx=(8, 4), pady=1
+        )
 
+        # 第 2 行：会话名（跨到最右）
         self.session_label.grid(row=2, column=0, sticky="w", **pad)
-        self.session_entry.grid(row=2, column=1, sticky="ew", **pad)
+        self.session_entry.grid(
+            row=2, column=1, columnspan=3, sticky="ew", **pad
+        )
 
+        # 第 3 行：重试间隔 + 余额门槛
         self.retry_label.grid(row=3, column=0, sticky="w", **pad)
         self.retry_spin.grid(row=3, column=1, sticky="w", **pad)
+        self.balance_label.grid(row=3, column=2, sticky="w", **pad)
+        self.balance_spin.grid(row=3, column=3, sticky="w", **pad)
 
-        self.balance_label.grid(row=4, column=0, sticky="w", **pad)
-        self.balance_spin.grid(row=4, column=1, sticky="w", **pad)
+        # 第 4 行：单次超时 + 余额门槛提示
+        self.timeout_label.grid(row=4, column=0, sticky="w", **pad)
+        self.timeout_spin.grid(row=4, column=1, sticky="w", **pad)
         self.balance_hint.grid(
-            row=5, column=1, sticky="w", padx=4, pady=(0, 2)
+            row=4, column=2, columnspan=2, sticky="w", padx=(8, 4), pady=1
         )
 
-        self.timeout_label.grid(row=6, column=0, sticky="w", **pad)
-        self.timeout_spin.grid(row=6, column=1, sticky="w", **pad)
-
+        # 第 5 行：两个选项勾选并排
         self.check_elig_check.grid(
-            row=7, column=0, columnspan=2, sticky="w", padx=4, pady=(4, 2)
+            row=5, column=0, columnspan=2, sticky="w", padx=4, pady=(4, 1)
         )
         self.high_mem_check.grid(
-            row=8, column=0, columnspan=2, sticky="w", padx=4, pady=(0, 2)
+            row=5, column=2, columnspan=2, sticky="w", padx=(8, 4), pady=(4, 1)
         )
 
         self.footer_label.grid(
-            row=9, column=0, columnspan=2, sticky="w", padx=4, pady=(6, 4)
+            row=6, column=0, columnspan=4, sticky="w", padx=4, pady=(3, 1)
         )
 
         # ---------------------------------------------------------- 绑定
@@ -235,12 +270,14 @@ class AccountConfigPanel(ttk.Frame):
             accel = cfg.accelerator if cfg.accelerator in ACCEL_CHOICES else "T4"
             self.accel_var.set(accel)
             self.enabled_var.set(bool(cfg.enabled))
+            self.batch_var.set(bool(getattr(cfg, "batch", True)))
             self.session_var.set(str(cfg.session_name))
             self.retry_var.set(_fmt_num(cfg.retry_interval))
             self.balance_var.set(_fmt_num(cfg.min_balance))
             self.timeout_var.set(_fmt_num(cfg.timeout))
             self.check_elig_var.set(bool(cfg.check_eligibility))
             self.high_mem_var.set(bool(cfg.high_mem))
+            self._update_rate_hint(accel)
         finally:
             self._loading = prev_loading
 
@@ -278,6 +315,7 @@ class AccountConfigPanel(ttk.Frame):
         return AccountConfig(
             id=self.account_id,
             enabled=bool(self.enabled_var.get()),
+            batch=bool(self.batch_var.get()),
             accelerator=accel,
             is_tpu=is_tpu,
             session_name=raw_session,
@@ -297,6 +335,31 @@ class AccountConfigPanel(ttk.Frame):
         finally:
             self._loading = prev_loading
 
+    def set_batch(self, batch: bool) -> None:
+        """程序化修改「参与批量抢卡」勾选状态，不触发 on_change。"""
+        prev_loading = self._loading
+        self._loading = True
+        try:
+            self.batch_var.set(bool(batch))
+        finally:
+            self._loading = prev_loading
+
+    # ================================================================ 费率提示
+    @staticmethod
+    def _rate_hint_text(accelerator: str) -> str:
+        rate = format_rate(accelerator)
+        if rate == "—":
+            return f"{RATE_HINT_PREFIX}—（估算）"
+        return f"{RATE_HINT_PREFIX}{rate[1:]}（估算）"
+
+    def _update_rate_hint(self, accelerator: str | None = None) -> None:
+        accel = accelerator if accelerator is not None else self.accel_var.get()
+        text = self._rate_hint_text(accel)
+        try:
+            self.rate_hint.configure(text=text)
+        except Exception:
+            pass
+
     # ================================================================ 事件处理
     def _on_toggle(self) -> None:
         """Checkbutton command 回调。"""
@@ -304,6 +367,7 @@ class AccountConfigPanel(ttk.Frame):
 
     def _on_immediate(self, _event=None) -> None:
         """Combobox 选中 / 回车等需要立即回调的事件。"""
+        self._update_rate_hint()
         self._notify_now()
 
     def _on_focus_out(self, _event=None) -> None:
@@ -371,4 +435,5 @@ __all__ = [
     "AccountConfigPanel",
     "DEBOUNCE_MS",
     "FOOTER_TEXT",
+    "RATE_HINT_PREFIX",
 ]

@@ -136,7 +136,10 @@ _BENIGN_WARNING_RE = re.compile(
 # ---------------------------------------------------------------------------
 # 1. READY
 # ---------------------------------------------------------------------------
-_READY_RE = re.compile(r"\bsession\s+ready\b", _FLAGS)
+# 必须是「独立成行」的 READY 提示（可选 [colab] 前缀 / 首尾空白 / 末尾句号），
+# 避免 "Session READY check failed: HTTP 503" 之类包含 READY 字样的失败行被误判。
+# classify_line 在匹配前已做 strip()，这里的 \s* 只是额外兜底。
+_READY_RE = re.compile(r"^\s*(?:\[colab\]\s*)?session\s+ready\.?\s*$", _FLAGS)
 
 # ---------------------------------------------------------------------------
 # 2. 具体失败类

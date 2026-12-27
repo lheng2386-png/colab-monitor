@@ -630,6 +630,70 @@ class IsAuthErrorTest(unittest.TestCase):
         self.assertFalse(status.is_auth_error(123))
 
 
+class NumericHelpersTest(unittest.TestCase, _StatusMockMixin):
+    def test_to_float_catches_overflow(self):
+        self.assertIsNone(status._to_float(10 ** 400))
+        self.assertIsNone(status._to_float("1e10000"))
+        self.assertIsNone(status._to_float(float("inf")))
+        self.assertIsNone(status._to_float(float("nan")))
+        self.assertEqual(status._to_float("1.5"), 1.5)
+        self.assertEqual(status._to_float(True), None)  # bool 不是数值
+
+    def test_to_int_catches_overflow(self):
+        self.assertIsNone(status._to_int(10 ** 400))
+        self.assertIsNone(status._to_int("1e10000"))
+        self.assertEqual(status._to_int("7"), 7)
+        self.assertEqual(status._to_int(3.9), 3)
+
+    def test_norm_variant_and_shape_catch_overflow(self):
+        self.assertEqual(status._norm_variant(10 ** 400), "VARIANT_UNSPECIFIED")
+        self.assertEqual(status._norm_shape(10 ** 400), "SHAPE_UNSPECIFIED")
+        self.assertEqual(status._norm_variant(float("inf")), "VARIANT_UNSPECIFIED")
+        self.assertEqual(status._norm_shape(float("nan")), "SHAPE_UNSPECIFIED")
+
+    def test_huge_numeric_fields_do_not_break_fetch(self):
+        self._install(
+            keyring_value=_auth_user_info(),
+            tokeninfo_resp=_resp(
+                200, json_data={"email": "huge@example.com", "expires_in": 10 ** 400}
+            ),
+            ccu_text=")]}'\n"
+            + json.dumps(
+                {
+                    "currentBalance": 10 ** 400,
+                    "consumptionRateHourly": 10 ** 400,
+                    "assignmentsCount": 10 ** 400,
+                    "eligibleGpus": ["T4"],
+                }
+            ),
+            assignments_text=")]}'\n"
+            + json.dumps(
+                {
+                    "assignments": [
+                        {
+                            "accelerator": "T4",
+                            "endpoint": "ep-huge",
+                            "variant": 10 ** 400,
+                            "machineShape": 10 ** 400,
+                            "runtimeProxyInfo": {"tokenExpiresInSeconds": 10 ** 400},
+                        }
+                    ]
+                }
+            ),
+        )
+        st = fetch_status(_make_account())
+        self.assertTrue(st.ok, st.error)
+        self.assertEqual(st.email, "huge@example.com")
+        self.assertIsNone(st.balance)
+        self.assertIsNone(st.hourly_rate)
+        self.assertIsNone(st.hours_remaining)
+        self.assertIsNone(st.assignments_count)
+        self.assertEqual(len(st.sessions), 1)
+        self.assertEqual(st.sessions[0].variant, "VARIANT_UNSPECIFIED")
+        self.assertEqual(st.sessions[0].machine_shape, "SHAPE_UNSPECIFIED")
+        self.assertIsNone(st.sessions[0].token_expires_in)
+
+
 class DataclassTest(unittest.TestCase):
     def test_session_info_fields(self):
         s = SessionInfo("T4", "ep1", "VARIANT_GPU", "SHAPE_STANDARD")

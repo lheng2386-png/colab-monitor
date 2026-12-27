@@ -90,6 +90,82 @@ class AccountConfigTest(unittest.TestCase):
         self.assertEqual(cfg.retry_interval, 15.0)
         self.assertEqual(cfg.min_balance, 0.0)
 
+    def test_validate_rejects_over_range_and_non_finite_numbers(self):
+        for kwargs in (
+            {"timeout": 900.001},
+            {"timeout": 10000.0},
+            {"timeout": float("inf")},
+            {"timeout": float("nan")},
+            {"timeout": 10 ** 400},
+            {"retry_interval": float("inf")},
+            {"retry_interval": 10 ** 400},
+            {"min_balance": float("nan")},
+            {"min_balance": 10 ** 400},
+        ):
+            with self.assertRaises(ValueError, msg=repr(kwargs)):
+                AccountConfig(id="acct1", **kwargs).validate()
+        # 边界值合法
+        AccountConfig(id="acct1", timeout=5.0).validate()
+        AccountConfig(id="acct1", timeout=900.0).validate()
+
+    def test_huge_numbers_do_not_drop_or_crash(self):
+        huge = 10 ** 400
+        self.assertEqual(config._to_float(huge, 7.0), 7.0)
+        self.assertEqual(config._to_float("1e10000", 7.0), 7.0)
+        self.assertEqual(config._to_float(float("inf"), 7.0), 7.0)
+        self.assertEqual(config._to_float(float("nan"), 7.0), 7.0)
+        self.assertEqual(config._to_float("2.5", 7.0), 2.5)
+
+        cfg = AccountConfig.from_dict(
+            {
+                "id": "acct1",
+                "retry_interval": huge,
+                "min_balance": huge,
+                "timeout": huge,
+            }
+        )
+        self.assertEqual(cfg.retry_interval, 15.0)
+        self.assertEqual(cfg.min_balance, 0.0)
+        self.assertEqual(cfg.timeout, 120.0)
+        cfg.validate()
+
+    def test_from_dict_clamps_timeout_to_bounds(self):
+        self.assertEqual(
+            AccountConfig.from_dict({"id": "a", "timeout": 10000}).timeout, 900.0
+        )
+        self.assertEqual(
+            AccountConfig.from_dict({"id": "a", "timeout": 900}).timeout, 900.0
+        )
+        self.assertEqual(AccountConfig.from_dict({"id": "a", "timeout": 2}).timeout, 5.0)
+        self.assertEqual(
+            AccountConfig.from_dict({"id": "a", "timeout": "1e10000"}).timeout, 120.0
+        )
+        # 越界值被夹到范围内后 validate 仍通过
+        AccountConfig.from_dict({"id": "a", "timeout": 10000}).validate()
+
+    def test_from_dict_sanitizes_session_name(self):
+        self.assertEqual(
+            AccountConfig.from_dict({"id": "a", "session_name": "  ok  "}).session_name,
+            "ok",
+        )
+        self.assertEqual(
+            AccountConfig.from_dict({"id": "a", "session_name": "x" * 64}).session_name,
+            "x" * 64,
+        )
+        for bad in (123, None, ["x"], "a\nb", "a\tb", " \n ", "x" * 65, "\x00abc", ""):
+            self.assertEqual(
+                AccountConfig.from_dict({"id": "a", "session_name": bad}).session_name,
+                "grab",
+                repr(bad),
+            )
+
+    def test_validate_rejects_bad_session_name(self):
+        for bad in (123, None, "", "   ", "\n", "a\nb", "a\tb", "x" * 65, "bad\x00"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                AccountConfig(id="acct1", session_name=bad).validate()
+        AccountConfig(id="acct1", session_name="ok-_1").validate()
+        AccountConfig(id="acct1", session_name="x" * 64).validate()
+
     def test_validate_rejects_bad_values(self):
         with self.assertRaises(ValueError):
             AccountConfig(id="").validate()
@@ -238,6 +314,33 @@ class ConfigStoreTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             store.update(AccountConfig(id="acct1", accelerator="NOPE"))
         self.assertFalse(os.path.exists(self.path))
+
+    def test_update_rejects_timeout_over_max(self):
+        store = ConfigStore(self.path)
+        with self.assertRaises(ValueError):
+            store.update(AccountConfig(id="acct1", timeout=901.0))
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_load_huge_numbers_does_not_drop_account(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        payload = (
+            '{"version": 1, "accounts": {'
+            '"acct1": {"timeout": 1' + "0" * 400 + ', '
+            '"retry_interval": 1e400, '
+            '"min_balance": 1' + "0" * 400 + "},"
+            '"acct2": {"timeout": 5000}'
+            "}}"
+        )
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write(payload)
+        cfgs = ConfigStore(self.path).load()
+        self.assertEqual(set(cfgs), {"acct1", "acct2"})
+        self.assertEqual(cfgs["acct1"].timeout, 120.0)
+        self.assertEqual(cfgs["acct1"].retry_interval, 15.0)
+        self.assertEqual(cfgs["acct1"].min_balance, 0.0)
+        self.assertEqual(cfgs["acct2"].timeout, 900.0)
+        cfgs["acct1"].validate()
+        cfgs["acct2"].validate()
 
     def test_reset(self):
         store = ConfigStore(self.path)

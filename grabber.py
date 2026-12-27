@@ -61,7 +61,10 @@ DEFAULT_PYTHON_EXEC = "/Users/Apple/colabcli/bin/python3.12"
 LAUNCHER = '''import sys, os
 import colab_cli.auth as A
 A.KEYRING_USERNAME = sys.argv[1]
-A.LEGACY_TOKEN_PATH = os.path.expanduser("~/.config/colab-cli/token_%s_legacy_none.json" % (sys.argv[1].replace("oauth_token", "") or "_main"))
+# 与 cb2/cb3/cb4 包装脚本的命名保持一致：oauth_token_acct2 -> token_acct2_legacy_none.json；
+# 主账号 oauth_token -> token_main_legacy_none.json（与 login.py 的 token%s_... 模板一致，
+# 不在 token 与后缀之间多加下划线）。
+A.LEGACY_TOKEN_PATH = os.path.expanduser("~/.config/colab-cli/token%s_legacy_none.json" % (sys.argv[1].replace("oauth_token", "") or "_main"))
 sys.argv = ["colab", "--config", sys.argv[2]] + sys.argv[3:]
 from colab_cli.cli import main
 sys.exit(main())
@@ -101,6 +104,14 @@ _REDACT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         re.compile(
             r"(?i)((?:access_token|refresh_token|id_token)[\"'\s:=]+)"
             r"[A-Za-z0-9._\-]+"
+        ),
+        r"\1***",
+    ),
+    # URL 查询参数里的 token= / auth=（也覆盖裸 token=xxx）
+    (
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9_])((?:access_token|refresh_token|id_token|token|auth)=)"
+            r"[^&\s'\"]+"
         ),
         r"\1***",
     ),
@@ -175,6 +186,7 @@ class _AttemptResult:
     """单次尝试（一个子进程）的结果汇总。"""
 
     ready: bool = False  # 是否看到 READY 行
+    saw_failure: bool = False  # 是否看到任何失败类日志行（READY 需等无失败才可信）
     best_kind: Optional[str] = None  # 本轮最具体的失败 kind
     best_detail: str = ""  # 与 best_kind 对应的简短说明
     timed_out: bool = False  # 是否因超过 cfg.timeout 被中止
@@ -571,6 +583,8 @@ class Grabber:
         if not failure:
             return
 
+        res.saw_failure = True
+
         # 记录本轮最具体的失败 kind（优先级高者胜；同级保留先出现的）
         if kind in _FAIL_PRIORITY:
             if res.best_kind is None or _FAIL_PRIORITY[kind] > _FAIL_PRIORITY.get(
@@ -650,7 +664,7 @@ class Grabber:
                     _emit_stopped("已停止（子进程已中止）")
                     return
 
-                if res.ready or res.returncode == 0:
+                if (res.ready or res.returncode == 0) and not res.saw_failure:
                     self._emit("ready", f"抢卡成功：{cfg.accelerator}")
                     return
 

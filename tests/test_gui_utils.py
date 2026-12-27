@@ -14,7 +14,6 @@ import re
 import subprocess
 import sys
 import textwrap
-import tkinter
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -46,7 +45,14 @@ class ImportSideEffectsTest(unittest.TestCase):
                 raise AssertionError("forbidden side effect during import gui")
 
             tkinter.Tk = deny
-            tkinter.Toplevel = deny
+            # 保留 Toplevel 类本身（gui._LoginDialog 需要可继承），只禁止真正创建窗口
+            _Toplevel = tkinter.Toplevel
+
+            class _DenyToplevel(_Toplevel):
+                def __init__(self, *args, **kwargs):
+                    deny()
+
+            tkinter.Toplevel = _DenyToplevel
             tkinter.mainloop = deny
             socket.socket.connect = deny
             socket.create_connection = deny
@@ -81,10 +87,6 @@ class ImportSideEffectsTest(unittest.TestCase):
         self.assertIn("IMPORT_CLEAN", proc.stdout)
         self.assertNotIn("Traceback", proc.stderr)
 
-    def test_import_does_not_run_mainloop_in_this_process(self):
-        # 若 import 时调用了 main()，进程会卡住或创建 _default_root；当前测试里应为 None。
-        self.assertIsNone(getattr(tkinter, "_default_root", None))
-
     def test_pure_helpers_are_callable(self):
         for name in (
             "redact_text",
@@ -92,6 +94,10 @@ class ImportSideEffectsTest(unittest.TestCase):
             "_fmt_money",
             "_fmt_hours",
             "_fmt_duration",
+            "_fmt_duration_short",
+            "_login_error_cell",
+            "_gpus_cell",
+            "_grab_kind_short",
             "_clean_enum",
             "_kind_short",
         ):
@@ -712,6 +718,125 @@ class KindShortTest(unittest.TestCase):
         for value in (None, "", "abc", 123, ["a"]):
             with self.subTest(value=value):
                 self.assertIsInstance(gui._kind_short(value), str)
+
+
+class FmtDurationShortTest(unittest.TestCase):
+    """主表登录状态列的紧凑时长（_fmt_duration 的窄列版本，语义保持一致）。"""
+
+    def test_seconds_minutes_hours_days(self):
+        self.assertEqual(gui._fmt_duration_short(0), "0秒")
+        self.assertEqual(gui._fmt_duration_short(59), "59秒")
+        self.assertEqual(gui._fmt_duration_short(60), "1分")
+        self.assertEqual(gui._fmt_duration_short(1320), "22分")
+        self.assertEqual(gui._fmt_duration_short(3599), "59分")
+        self.assertEqual(gui._fmt_duration_short(3600), "1时")
+        self.assertEqual(gui._fmt_duration_short(3660), "1时1分")
+        self.assertEqual(gui._fmt_duration_short(86399), "23时59分")
+        self.assertEqual(gui._fmt_duration_short(86400), "1天")
+        self.assertEqual(gui._fmt_duration_short(90000), "1天1时")
+        self.assertEqual(gui._fmt_duration_short(176400), "2天1时")
+
+    def test_invalid_values_show_dash(self):
+        for value in (None, True, False, "abc", float("nan"), float("inf"), [], {}):
+            with self.subTest(value=value):
+                self.assertEqual(gui._fmt_duration_short(value), DASH)
+
+    def test_negative_and_numeric_str(self):
+        self.assertEqual(gui._fmt_duration_short(-5), "0秒")
+        self.assertEqual(gui._fmt_duration_short("1320"), "22分")
+
+    def test_not_longer_than_long_form(self):
+        for s in (0, 59, 60, 1320, 3599, 3600, 3660, 86399, 86400, 176400):
+            with self.subTest(seconds=s):
+                short = gui._fmt_duration_short(s)
+                self.assertLessEqual(len(short), len(gui._fmt_duration(s)))
+                self.assertNotIn(" ", short)
+
+
+class LoginErrorCellTest(unittest.TestCase):
+    """主表登录状态列的错误摘要（只取第一条、压缩类别）。"""
+
+    def test_common_messages_are_compact(self):
+        cases = {
+            "配额查询失败(HTTP 500)": "配额失败(500)",
+            "配额查询失败(TimeoutError)": "配额失败(超时)",
+            "会话查询失败(ConnectionError)": "会话失败(断连)",
+            "会话查询失败(HTTP 503)": "会话失败(503)",
+            "登录校验失败(HTTP 400)": "登录失败(400)",
+            "登录校验失败(TimeoutError)": "登录失败(超时)",
+            "token 刷新失败(ConnectTimeout)": "刷新失败(超时)",
+            "凭据缺失": "凭据缺失",
+            "凭据读取失败(KeyringLocked)": "凭据失败(钥匙串)",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(gui._login_error_cell(raw), expected)
+
+    def test_only_first_reason_kept(self):
+        raw = "配额查询失败(TimeoutError); 会话查询失败(ConnectionError)"
+        self.assertEqual(gui._login_error_cell(raw), "配额失败(超时)")
+
+    def test_empty_and_unknown_fallbacks(self):
+        self.assertEqual(gui._login_error_cell(""), "查询失败")
+        self.assertEqual(gui._login_error_cell(None), "查询失败")
+        self.assertEqual(gui._login_error_cell("某个奇怪异常"), "某个奇怪异常")
+        self.assertTrue(gui._login_error_cell("x" * 80))
+        self.assertLessEqual(len(gui._login_error_cell("x" * 80)), 14)
+
+    def test_token_is_redacted(self):
+        out = gui._login_error_cell("查询失败(" + FAKE_ACCESS_TOKEN + ")")
+        self.assertNotIn(FAKE_ACCESS_TOKEN, out)
+        self.assertNotIn("ya29", out)
+
+
+class GpusCellTest(unittest.TestCase):
+    """主表「可用 GPU」列：短列表原样拼接，超长保留前几项 +N。"""
+
+    def test_short_lists_join_without_spaces(self):
+        self.assertEqual(gui._gpus_cell(["G4", "A100", "L4", "T4"]), "G4,A100,L4,T4")
+        self.assertEqual(gui._gpus_cell(["V6E1"]), "V6E1")
+
+    def test_empty_shows_dash(self):
+        for value in (None, [], [""], ["  "]):
+            with self.subTest(value=value):
+                self.assertEqual(gui._gpus_cell(value), DASH)
+
+    def test_long_list_folds_to_plus_n(self):
+        out = gui._gpus_cell(["G4", "A100", "L4", "T4", "V6E1", "H100"])
+        self.assertEqual(out, "G4,A100,L4+3")
+        out = gui._gpus_cell(["V6E1", "V5E1", "T4", "L4", "A100"])
+        self.assertEqual(out, "V6E1,V5E1,T4+2")
+
+    def test_output_never_exceeds_limit_when_first_item_fits(self):
+        for items in (["G4"] * 10, ["A100", "L4", "T4", "V6E1", "H100"], ["G4", "A100", "L4", "T4"]):
+            with self.subTest(items=items):
+                out = gui._gpus_cell(items)
+                self.assertLessEqual(len(out), gui._GPU_CELL_MAX_CHARS + 2)
+
+    def test_single_overlong_item_returned_as_is(self):
+        self.assertEqual(gui._gpus_cell(["SUPERLONGACCELERATOR"]), "SUPERLONGACCELERATOR")
+
+
+class GrabKindShortTest(unittest.TestCase):
+    def test_long_kinds_are_mapped(self):
+        self.assertEqual(gui._grab_kind_short("会话数已达上限"), "已达上限")
+        self.assertEqual(gui._grab_kind_short("无权限或无配额"), "无配额")
+        self.assertEqual(gui._grab_kind_short("抢卡线程异常"), "线程异常")
+        self.assertEqual(gui._grab_kind_short("构造命令失败"), "命令失败")
+
+    def test_other_kinds_unchanged(self):
+        self.assertEqual(gui._grab_kind_short("容量不足"), "容量不足")
+        self.assertEqual(gui._grab_kind_short("请求过频"), "请求过频")
+        self.assertEqual(gui._grab_kind_short("超时"), "超时")
+
+    def test_empty_is_failure(self):
+        for value in (None, "", "  "):
+            with self.subTest(value=value):
+                self.assertEqual(gui._grab_kind_short(value), "失败")
+
+    def test_never_contains_token(self):
+        out = gui._grab_kind_short(FAKE_ACCESS_TOKEN)
+        self.assertNotIn("ya29", out)
 
 
 if __name__ == "__main__":

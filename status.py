@@ -104,7 +104,8 @@ def _to_float(value: Any) -> float | None:
         return None
     try:
         result = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # float(10**400) 抛 OverflowError；不能让一个畸形数值字段直接炸掉整条状态
         return None
     if not math.isfinite(result):
         return None
@@ -171,9 +172,13 @@ def _norm_variant(value: Any) -> str:
     if value is None or isinstance(value, bool):
         return "VARIANT_UNSPECIFIED"
     if isinstance(value, (int, float)):
-        if not math.isfinite(float(value)):
+        try:
+            f = float(value)
+        except OverflowError:
             return "VARIANT_UNSPECIFIED"
-        iv = int(value)
+        if not math.isfinite(f):
+            return "VARIANT_UNSPECIFIED"
+        iv = int(f)
         return _VARIANT_BY_INT.get(iv, f"VARIANT_{iv}")
     if isinstance(value, str):
         text = value.strip().upper()
@@ -189,9 +194,13 @@ def _norm_shape(value: Any) -> str:
     if value is None or isinstance(value, bool):
         return "SHAPE_UNSPECIFIED"
     if isinstance(value, (int, float)):
-        if not math.isfinite(float(value)):
+        try:
+            f = float(value)
+        except OverflowError:
             return "SHAPE_UNSPECIFIED"
-        iv = int(value)
+        if not math.isfinite(f):
+            return "SHAPE_UNSPECIFIED"
+        iv = int(f)
         return _SHAPE_BY_INT.get(iv, f"SHAPE_{iv}")
     if isinstance(value, str):
         text = value.strip().upper()

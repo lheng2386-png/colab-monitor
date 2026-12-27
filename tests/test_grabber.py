@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -150,6 +151,46 @@ class DefaultCommandTest(unittest.TestCase):
 
     def test_default_python_exec_constant(self):
         self.assertTrue(os.path.isabs(grabber.DEFAULT_PYTHON_EXEC))
+
+    def test_launcher_legacy_token_path_matches_wrapper_naming(self):
+        # 与 cb2/cb3/cb4 包装脚本 / login.py 的 token{%s}_legacy_none.json 命名一致：
+        # 不能出现 token__acct2_legacy_none.json 这类双下划线。
+        self.assertIn("token%s_legacy_none.json", grabber.LAUNCHER)
+        self.assertNotIn("token_%s_legacy_none.json", grabber.LAUNCHER)
+        # 直接执行 LAUNCHER 里的真实表达式（只做字符串拼接 + expanduser，不读文件/不联网）
+        legacy_lines = [
+            ln for ln in grabber.LAUNCHER.splitlines() if "LEGACY_TOKEN_PATH" in ln
+        ]
+        self.assertEqual(len(legacy_lines), 1, legacy_lines)
+        for keyring_user, expected in (
+            ("oauth_token", "token_main_legacy_none.json"),
+            ("oauth_token_acct2", "token_acct2_legacy_none.json"),
+            ("oauth_token_acct3", "token_acct3_legacy_none.json"),
+        ):
+            A = types.SimpleNamespace()
+            fake_sys = types.SimpleNamespace(
+                argv=["-c", keyring_user, "/tmp/x.json"]
+            )
+            exec(legacy_lines[0], {"A": A, "os": os, "sys": fake_sys})
+            base = os.path.basename(A.LEGACY_TOKEN_PATH)
+            self.assertEqual(base, expected, keyring_user)
+            self.assertNotIn("token__", base)
+        # 默认命令里实际使用的 argv[1] 是账号的 keyring_user
+        acct = make_account()
+        cfg = AccountConfig(id="acct1", accelerator="T4", session_name="grab")
+        argv = grabber._default_command(acct, cfg, "/custom/python3.12")
+        self.assertEqual(argv[3], "oauth_token")
+
+    def test_grabber_redact_query_params(self):
+        cases = (
+            ("https://x/y?token=abc123&x=1", "https://x/y?token=***&x=1"),
+            ("https://x/y?auth=xyz&bar=2", "https://x/y?auth=***&bar=2"),
+            ("token=abc", "token=***"),
+            ("access_token=SECRET123&z=1", "access_token=***&z=1"),
+            ("plain text", "plain text"),
+        )
+        for raw, expected in cases:
+            self.assertEqual(grabber._redact(raw), expected, raw)
         self.assertIn("python", os.path.basename(grabber.DEFAULT_PYTHON_EXEC))
 
 
@@ -616,6 +657,61 @@ echo '[colab] Session READY.'
             self.assertNotIn("0gFakeRefreshTokenXYZ", ev.message, f"refresh token 明文泄露: {ev}")
         logs = [e.message for e in events if e.kind == "log"]
         self.assertTrue(any("***" in m for m in logs), logs)
+
+    def test_handle_line_sets_saw_failure_for_failure_kinds(self):
+        cfg = make_cfg(retry_interval=5.0)
+        rec = Recorder()
+        g = Grabber(
+            self.account,
+            cfg,
+            lambda _a: None,
+            rec,
+            command_builder=lambda a, c, p: ["/bin/sh", "-c", "true"],
+        )
+        res = grabber._AttemptResult()
+        g._handle_line(READY_LINE, res)
+        self.assertTrue(res.ready)
+        self.assertFalse(res.saw_failure)
+        g._handle_line(HTTP_503_LINE, res)
+        self.assertTrue(res.saw_failure)
+        self.assertEqual(res.best_kind, "NO_CAPACITY")
+        res2 = grabber._AttemptResult()
+        g._handle_line("INFO: just some progress", res2)
+        g._handle_line("hello world", res2)
+        self.assertFalse(res2.saw_failure)
+        self.assertFalse(res2.ready)
+
+    def test_ready_line_then_failure_line_does_not_emit_ready(self):
+        # 子进程恰好退出码 0 且输出过 READY，但同轮也打印了失败行：不能判成功
+        script = self.write_script(
+            "fake_ok_with_fail.sh",
+            f"""
+echo '[colab] Backend returned HTTP 503 while allocating T4 GPU.'
+echo '{READY_LINE}'
+exit 0
+""",
+        )
+        rec = Recorder()
+        cfg = make_cfg(retry_interval=5.0)
+        g = Grabber(
+            self.account,
+            cfg,
+            lambda _a: None,
+            rec,
+            command_builder=lambda a, c, p: ["/bin/sh", script],
+        )
+        g.start()
+        try:
+            fail = rec.wait_for(lambda e: e.kind == "fail", timeout=5.0)
+            self.assertIsNotNone(fail, f"events={rec.snapshot()}")
+            self.assertFalse(wait_until(lambda: not g.is_running, timeout=0.3))
+        finally:
+            self.finish(g)
+        kinds = rec.kinds()
+        self.assertNotIn("ready", kinds, kinds)
+        self.assertIn("fail", kinds, kinds)
+        self.assertEqual(kinds.count("attempt"), 1)
+        self.assertIn("stopped", kinds)
 
     def test_token_in_failure_line_redacted(self):
         script = self.write_script(

@@ -15,6 +15,7 @@ import argparse
 import dataclasses
 import json
 import os
+import re
 import sys
 from typing import Any
 
@@ -49,6 +50,38 @@ _SAFE_TOKEN_SUBSTRINGS = (
 )
 _SECRET_SUBSTRINGS = ("token", "secret", "password", "cookie", "authorization", "credential")
 
+# 自由文本值里的 token 形态（异常信息、备注、endpoint 等），一律替换为 ***：
+#   - ya29.* / 1//*（Google OAuth access / refresh token）
+#   - "Bearer <token>"
+#   - token= / auth= / access_token= 等查询参数
+#   - 任意长度 >= 32 的连续 token 形态字符串（base64url / JWT 等不透明长串）
+_TOKEN_TEXT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"ya29\.[A-Za-z0-9._\-]+"), "***"),
+    (re.compile(r"1//[A-Za-z0-9._\-]+"), "***"),
+    (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._\-]+"), r"\1***"),
+    (
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9_])"
+            r"(access_token|refresh_token|id_token|token|auth)=[^&\s'\"]+"
+        ),
+        r"\1=***",
+    ),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9._\-])[A-Za-z0-9._\-]{32,}(?![A-Za-z0-9._\-])"
+        ),
+        "***",
+    ),
+]
+
+
+def _scrub_text(text: str) -> str:
+    """把自由文本里形似 token 的片段替换为 ***。"""
+    out = text
+    for pattern, repl in _TOKEN_TEXT_PATTERNS:
+        out = pattern.sub(repl, out)
+    return out
+
 
 def _is_secret_key(key: Any) -> bool:
     if not isinstance(key, str):
@@ -67,8 +100,10 @@ def _redact(value: Any, depth: int = 0) -> Any:
     """递归转换为可 JSON 序列化的纯 Python 对象，并剔除敏感字段。"""
     if depth > 12:
         return "<...>"
-    if value is None or isinstance(value, (bool, int, float, str)):
+    if value is None or isinstance(value, (bool, int, float)):
         return value
+    if isinstance(value, str):
+        return _scrub_text(value)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         try:
             value = dataclasses.asdict(value)
@@ -93,7 +128,7 @@ def _redact(value: Any, depth: int = 0) -> Any:
     # 其他对象：尝试 __dict__，再退化为 str
     if hasattr(value, "__dict__"):
         return _redact(vars(value), depth + 1)
-    return str(value)
+    return _scrub_text(str(value))
 
 
 # ---------------------------------------------------------------------------
@@ -139,7 +174,7 @@ def _fmt_duration(seconds: Any) -> str:
         return seconds
     try:
         total = int(float(seconds))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return str(seconds)
     if total < 0:
         return f"已过期 ({total}s)"
@@ -156,7 +191,10 @@ def _fmt_hours(hours: Any) -> str:
     if hours is None:
         return "-"
     if isinstance(hours, (int, float)) and not isinstance(hours, bool):
-        return f"{float(hours):.2f} 小时"
+        try:
+            return f"{float(hours):.2f} 小时"
+        except (OverflowError, ValueError):
+            return str(hours)
     return str(hours)
 
 
@@ -166,7 +204,10 @@ def _fmt_num(value: Any, unit: str = "") -> str:
     if isinstance(value, bool):
         return str(value)
     if isinstance(value, (int, float)):
-        return f"{float(value):g}{unit}"
+        try:
+            return f"{float(value):g}{unit}"
+        except (OverflowError, ValueError):
+            return str(value)
     return str(value)
 
 
@@ -201,10 +242,17 @@ _AVAILABLE_HOURS_NAMES = (
     "available_time_hours",
     "available_time",
     "hours_left",
+    "hours_remaining",
     "remaining_hours",
     "usable_hours",
 )
-_ACTIVE_SESSIONS_NAMES = ("active_sessions", "active_session_count", "sessions_count", "active_count")
+_ACTIVE_SESSIONS_NAMES = (
+    "active_sessions",
+    "active_session_count",
+    "sessions_count",
+    "active_count",
+    "assignments_count",
+)
 _ELIGIBLE_GPU_NAMES = ("eligible_gpu", "eligible_gpus", "gpu_eligible", "gpus", "gpu")
 _ELIGIBLE_TPU_NAMES = ("eligible_tpu", "eligible_tpus", "tpu_eligible", "tpus", "tpu")
 _SESSION_LIST_NAMES = ("sessions", "active_session_list", "session_list", "assignments")
@@ -240,6 +288,32 @@ def _print_session(idx: int, sess: Any) -> None:
     print(f"    [{idx}] " + "  ".join(parts))
 
 
+def _safe_error_text(type_name: str, exc: BaseException | None = None) -> str:
+    """组合「异常类型名 + 脱敏后的短文本」，供失败说明使用。
+
+    - 默认只返回类型名（绝不输出 str(exc) 原文）。
+    - 若异常文本脱敏后仍含任何疑似 token 形态片段，则彻底丢弃文本，只留类型名。
+    """
+    label = str(type_name or "Exception")
+    if exc is None:
+        return label
+    try:
+        raw = str(exc)
+    except Exception:
+        return label
+    if not raw:
+        return label
+    scrubbed = _scrub_text(" ".join(raw.split()))
+    if not scrubbed:
+        return label
+    if "***" in scrubbed or "<redacted>" in scrubbed:
+        # 文本里出现过 token 形态（已被替换）：整段丢弃，只留类型名
+        return label
+    if len(scrubbed) > 160:
+        scrubbed = scrubbed[:159] + "…"
+    return f"{label}: {scrubbed}"
+
+
 def print_text_report(acct: Any, status: Any, error: str | None) -> None:
     print("=" * 78)
     acct_id = getattr(acct, "id", "?")
@@ -255,10 +329,10 @@ def print_text_report(acct: Any, status: Any, error: str | None) -> None:
     if config_path:
         print(f"  会话文件 : {config_path}")
     if error:
-        print(f"  查询失败 : {error}")
+        print(f"  查询失败 : {_scrub_text(str(error))}")
         return
 
-    data = _to_plain(status)
+    data = _redact(_to_plain(status))
     email = _find(data, _EMAIL_NAMES)
     login_ok = _find(data, _LOGIN_OK_NAMES)
     token_remaining = _find(data, _TOKEN_REMAIN_NAMES)
@@ -360,6 +434,15 @@ def _call_fetch_status(acct: Any) -> Any:
         raise first_err
 
 
+def _status_ok(status: Any) -> bool:
+    """判断 fetch_status 返回值是否成功（ok=True）；缺失 ok 字段视为失败。"""
+    if status is None:
+        return False
+    if isinstance(status, dict):
+        return bool(status.get("ok", False))
+    return bool(getattr(status, "ok", False))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="probe.py",
@@ -379,9 +462,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if _STATUS_IMPORT_ERROR is not None:
+        # 只输出异常类型名：异常文本可能带 URL/参数（含 token）
         print(
             "错误：无法导入 status.py（"
-            f"{type(_STATUS_IMPORT_ERROR).__name__}: {_STATUS_IMPORT_ERROR}）。"
+            f"{type(_STATUS_IMPORT_ERROR).__name__}）。"
             "请确认 status.py 已就绪。",
             file=sys.stderr,
         )
@@ -390,7 +474,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         all_accounts = discover_accounts()
     except Exception as exc:
-        print(f"错误：发现账号失败（{type(exc).__name__}: {exc}）", file=sys.stderr)
+        print(f"错误：发现账号失败（{type(exc).__name__}）", file=sys.stderr)
         return 2
 
     if not all_accounts:
@@ -426,8 +510,12 @@ def main(argv: list[str] | None = None) -> int:
         try:
             status = _call_fetch_status(acct)
         except Exception as exc:  # 单个账号失败不影响其他账号
-            error = f"{type(exc).__name__}: {exc}"
+            # 默认只输出异常类型名；若流程可提供脱敏后的短文本，见 _safe_error_text
+            error = _safe_error_text(type(exc).__name__)
             had_error = True
+        else:
+            if not _status_ok(status):
+                had_error = True
 
         if args.json:
             if error is not None:
