@@ -56,6 +56,7 @@ import rates
 from accounts import Account, add_account, discover_accounts, next_free_index
 from config import AccountConfig, ConfigStore
 from grabber import GrabEvent, Grabber
+from release import DEFAULT_RELEASE_TIMEOUT, ReleaseEvent, ReleaseRunner
 from status import AccountStatus, SessionInfo, fetch_status, is_auth_error
 
 try:  # 配置面板由另一个模块提供；缺失时优雅降级为占位提示
@@ -681,6 +682,7 @@ class ColabMonitorApp:
         self.statuses: dict[str, AccountStatus] = {}
         self.configs: dict[str, AccountConfig] = {}
         self.grabbers: dict[str, Grabber] = {}
+        self._releasing: dict[str, ReleaseRunner] = {}
         self.grab_states: dict[str, dict[str, str]] = {}
         self._last_error_logged: dict[str, str] = {}
 
@@ -1177,6 +1179,14 @@ class ColabMonitorApp:
         )
         self.stop_btn.pack(side="left", padx=(8, 0))
         self.stop_btn.state(["disabled"])
+        self.release_btn = ttk.Button(
+            btn_row,
+            text="🧹 释放会话",
+            style="Secondary.TButton",
+            command=self._on_release_clicked,
+        )
+        self.release_btn.pack(side="left", padx=(8, 0))
+        self.release_btn.state(["disabled"])
 
         ttk.Label(
             parent, text="配置改动会自动保存", style="CardMuted.TLabel"
@@ -1362,6 +1372,8 @@ class ColabMonitorApp:
                     self._handle_status(item[1], item[2], item[3])
                 elif kind == "grab":
                     self._handle_grab_event(item[1])
+                elif kind == "release":
+                    self._handle_release_event(item[1])
                 elif kind == "login":
                     self._handle_login_event(item[1], item[2], item[3], item[4], item[5])
             except Exception as exc:  # 单条事件失败不影响后续轮询
@@ -1432,6 +1444,8 @@ class ColabMonitorApp:
         parts = [f"{total} 个账号", f"{ok_count} 个正常", f"{sess_count} 个会话运行中"]
         if grabbing:
             parts.append(f"抢卡中 {grabbing}")
+        if self._releasing:
+            parts.append(f"释放中 {len(self._releasing)}")
         if auth_count:
             parts.append(f"需重新登录 {auth_count}")
         self.summary_var.set(" · ".join(parts))
@@ -1533,6 +1547,8 @@ class ColabMonitorApp:
             return f"❌ {_grab_kind_short(gs.get('kind'))}", "g_failed"
         if state == "ready":
             return f"✅ 抢到 {accel}", "g_ready"
+        if state == "released":
+            return f"已释放 {accel}", "g_stopped"
         if state == "stopped":
             return "已停止", "g_stopped"
         if cfg is not None and cfg.enabled:
@@ -1919,14 +1935,61 @@ class ColabMonitorApp:
             self.grabbers.pop(aid, None)
         return running
 
+    def _release_targets(self, aid: Optional[str]) -> list[str]:
+        """该账号当前可释放的目标：优先用状态里各会话的 endpoint，其次退回会话名。"""
+        if not aid:
+            return []
+        st = self.statuses.get(aid)
+        targets: list[str] = []
+        if st is not None and getattr(st, "ok", False):
+            for s in getattr(st, "sessions", None) or []:
+                ep = str(getattr(s, "endpoint", "") or "").strip()
+                if ep and ep not in targets:
+                    targets.append(ep)
+        if targets:
+            return targets
+        gs = self.grab_states.get(aid) or {}
+        try:
+            count = int(getattr(st, "assignments_count", None) or 0)
+        except (TypeError, ValueError):
+            count = 0
+        if gs.get("state") == "ready" or count > 0:
+            cfg = self.configs.get(aid)
+            name = str(getattr(cfg, "session_name", "") or "").strip() if cfg is not None else ""
+            if name:
+                return [name]
+        return []
+
+    def _release_running(self, aid: Optional[str]) -> bool:
+        if not aid:
+            return False
+        r = self._releasing.get(aid)
+        if r is None:
+            return False
+        try:
+            running = bool(r.is_running)
+        except Exception:
+            running = False
+        if not running and self._releasing.get(aid) is r:
+            # 线程已结束但 finished 事件尚未处理：清理引用，避免按钮永久禁用
+            self._releasing.pop(aid, None)
+        return running
+
     def _update_action_buttons(self) -> None:
         aid = self._selected_id
         has_sel = bool(aid and aid in self._accounts_by_id)
         running = self._grabber_running(aid) if has_sel else False
+        releasing = self._release_running(aid) if has_sel else False
+        can_release = bool(
+            has_sel and not running and not releasing and self._release_targets(aid)
+        )
         try:
-            self.start_btn.state(["disabled"] if (not has_sel or running) else ["!disabled"])
+            self.start_btn.state(
+                ["disabled"] if (not has_sel or running or releasing) else ["!disabled"]
+            )
             self.stop_btn.state(["!disabled"] if (has_sel and running) else ["disabled"])
-        except tk.TclError:
+            self.release_btn.state(["!disabled"] if can_release else ["disabled"])
+        except (tk.TclError, AttributeError):
             pass
 
         # 批量按钮：没有可参与账号时禁用「一键抢卡（全部）」，没有运行中抢卡时禁用「全部停止」
@@ -1937,6 +2000,8 @@ class ColabMonitorApp:
             if self._grabber_running(a):
                 any_running = True
                 continue
+            if a in self._releasing:
+                continue  # 正在释放会话的账号暂不参与批量抢卡
             cfg = self.configs.get(a)
             if cfg is None or bool(getattr(cfg, "batch", True)):
                 batch_avail = True
@@ -1986,6 +2051,8 @@ class ColabMonitorApp:
         if aid not in self._accounts_by_id:
             return False
         if self._grabber_running(aid):
+            return False
+        if self._release_running(aid) or aid in self._releasing:
             return False
         acct = self._accounts_by_id[aid]
         if cfg is None:
@@ -2050,7 +2117,7 @@ class ColabMonitorApp:
         skipped = 0
         for acct in self.accounts:
             aid = acct.id
-            if self._grabber_running(aid):
+            if self._grabber_running(aid) or aid in self._releasing:
                 skipped += 1
                 continue
             cfg = self._read_cfg_for(aid)
@@ -2243,6 +2310,135 @@ class ColabMonitorApp:
             self._log(f"{acct.label} {raw_msg}", "muted", ts=ts)
 
         self.grab_states[aid] = gs
+        self._update_row(aid)
+        if aid == self._selected_id:
+            self._update_detail()
+        self._update_action_buttons()
+        self._update_summary()
+
+    # ================================================================== 释放会话
+    def queue_release_event(self, event: ReleaseEvent) -> None:
+        """ReleaseRunner 的 emit 回调（后台线程调用）：只入队，不碰 Tk。"""
+        try:
+            self.queue.put(("release", event))
+        except Exception:
+            pass
+
+    def _on_release_clicked(self) -> None:
+        """🧹 释放会话：停止选中账号的运行中会话（效果等同 colab stop）。"""
+        if self._closing:
+            return
+        aid = self._selected_id
+        if not aid or aid not in self._accounts_by_id:
+            return
+        acct = self._accounts_by_id[aid]
+        if self._grabber_running(aid):
+            return
+        if self._release_running(aid) or aid in self._releasing:
+            return
+        targets = self._release_targets(aid)
+        if not targets:
+            self._log(f"{acct.label} 没有可释放的会话", "muted")
+            self._update_action_buttons()
+            return
+
+        runner = ReleaseRunner(
+            account=acct,
+            targets=targets,
+            emit=self.queue_release_event,
+            timeout=DEFAULT_RELEASE_TIMEOUT,
+        )
+        self._releasing[aid] = runner
+        try:
+            runner.start()
+        except Exception as exc:
+            self._releasing.pop(aid, None)
+            self._log(
+                f"{acct.label} 启动释放失败：{type(exc).__name__}: {redact_text(str(exc))}",
+                "error",
+            )
+            self._update_action_buttons()
+            return
+
+        self._log(
+            f"{acct.label} 开始释放 {len(targets)} 个会话（效果等同 colab stop）…",
+            "attempt",
+        )
+        self._update_row(aid)
+        if aid == self._selected_id:
+            self._update_detail()
+        self._update_action_buttons()
+        self._update_summary()
+
+    def _mark_released_locally(self, aid: str, target: str) -> None:
+        """本地立即反映：从缓存状态的会话列表里移除该 endpoint，更新抢卡状态。"""
+        st = self.statuses.get(aid)
+        if st is not None:
+            sessions = list(getattr(st, "sessions", None) or [])
+            kept = [
+                s
+                for s in sessions
+                if str(getattr(s, "endpoint", "") or "").strip() != target
+            ]
+            if len(kept) != len(sessions):
+                count = getattr(st, "assignments_count", None)
+                try:
+                    count_n = int(count) if count is not None else None
+                except (TypeError, ValueError):
+                    count_n = None
+                if count_n is not None and count_n > 0:
+                    count_n = max(len(kept), count_n - 1) if kept else 0
+                self.statuses[aid] = replace(
+                    st, sessions=kept, assignments_count=count_n
+                )
+    def _mark_grab_released(self, aid: str) -> None:
+        gs = self.grab_states.get(aid) or {"state": "idle", "kind": "", "accel": ""}
+        if gs.get("state") == "ready":
+            gs.update(state="released", kind="")
+            self.grab_states[aid] = gs
+
+    def _handle_release_event(self, ev: ReleaseEvent) -> None:
+        if self._closing:
+            return
+        aid = str(getattr(ev, "account_id", "") or "")
+        if aid not in self._accounts_by_id:
+            return
+        acct = self._accounts_by_id[aid]
+        kind = str(getattr(ev, "kind", "") or "")
+        raw_msg = redact_text(getattr(ev, "message", "") or "")
+        target = str(getattr(ev, "target", "") or "")
+        ts = getattr(ev, "time", None)
+
+        if kind == "start":
+            self._log(f"{acct.label} {raw_msg}", "attempt", ts=ts)
+        elif kind == "done":
+            self._mark_released_locally(aid, target)
+            self._log(f"{acct.label} {raw_msg}", "ready", ts=ts)
+        elif kind == "fail":
+            self._log(f"{acct.label} {raw_msg}", "error", ts=ts)
+        elif kind == "stopped":
+            self._releasing.pop(aid, None)
+            self._log(f"{acct.label} {raw_msg}", "stopped", ts=ts)
+        elif kind == "finished":
+            self._releasing.pop(aid, None)
+            ok = int(getattr(ev, "ok", 0) or 0)
+            failed = int(getattr(ev, "failed", 0) or 0)
+            level = "ready" if (ok and not failed) else ("error" if failed and not ok else "muted")
+            self._log(f"{acct.label} {raw_msg}", level, ts=ts)
+            if ok > 0 and failed == 0:
+                self._mark_grab_released(aid)
+            if ok > 0:
+                # 延迟一次刷新，以服务端为准核对剩余会话
+                try:
+                    job = self.root.after(READY_REFRESH_DELAY_MS, self._refresh_after_ready)
+                    self._ready_refresh_after_ids.append(job)
+                except tk.TclError:
+                    pass
+        elif kind == "log":
+            self._log(f"{acct.label} · {raw_msg}", "muted", ts=ts)
+        else:
+            self._log(f"{acct.label} {raw_msg}", "muted", ts=ts)
+
         self._update_row(aid)
         if aid == self._selected_id:
             self._update_detail()
@@ -2722,14 +2918,40 @@ class ColabMonitorApp:
                 break
             t.join(remaining)
 
+    def _stop_all_releases(self, timeout: float = STOP_ALL_TIMEOUT) -> None:
+        """并行停止所有 ReleaseRunner，最多等待 timeout 秒。"""
+        runners = list(self._releasing.values())
+        self._releasing.clear()
+        if not runners:
+            return
+
+        def _safe_stop(r: ReleaseRunner) -> None:
+            try:
+                r.stop()
+            except Exception:
+                pass
+
+        threads: list[threading.Thread] = []
+        for r in runners:
+            t = threading.Thread(target=_safe_stop, args=(r,), daemon=True, name="release-stop")
+            t.start()
+            threads.append(t)
+        deadline = time.monotonic() + max(0.0, timeout)
+        for t in threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            t.join(remaining)
+
     def _on_close(self) -> None:
-        """WM_DELETE_WINDOW：停止所有 Grabber 与进行中的登录后关闭窗口。"""
+        """WM_DELETE_WINDOW：停止所有 Grabber / 释放任务与进行中的登录后关闭窗口。"""
         if self._closing:
             return
         self._closing = True
         self._cancel_after_jobs()
         self._cancel_login()
         self._stop_all_grabbers(STOP_ALL_TIMEOUT)
+        self._stop_all_releases(STOP_ALL_TIMEOUT)
         try:
             self.root.destroy()
         except tk.TclError:
@@ -2748,6 +2970,7 @@ class ColabMonitorApp:
         self._cancel_after_jobs()
         self._cancel_login()
         self._stop_all_grabbers(0.8)
+        self._stop_all_releases(0.8)
 
 
 # ---------------------------------------------------------------------------

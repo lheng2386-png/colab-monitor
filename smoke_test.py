@@ -72,6 +72,7 @@ SIBLINGS = (
     "errors.py",
     "grabber.py",
     "gui_config.py",
+    "release.py",
 )
 
 # App-level selection entry points tried when the UI is not a Treeview/Listbox.
@@ -701,6 +702,7 @@ def _diagnose(root, app, state):
             "cfg_panel",
             "start_btn",
             "stop_btn",
+            "release_btn",
             "log_text",
         ):
             w = getattr(app, attr, None)
@@ -739,7 +741,7 @@ def _diagnose(root, app, state):
             except Exception:
                 pass
         # start/stop button mapped state
-        for attr in ("start_btn", "stop_btn"):
+        for attr in ("start_btn", "stop_btn", "release_btn"):
             w = getattr(app, attr, None)
             if w is not None:
                 try:
